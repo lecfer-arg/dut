@@ -152,7 +152,7 @@
     <div class="nav-tab active" onclick="switchTab('listado', this)">📋 Listado</div>
     <div class="nav-tab" onclick="switchTab('contrato', this)">📄 Contrato</div>
   </nav>
-  <div style="display:flex;align-items:center;padding:0 16px 0 8px;"><span style="color:rgba(255,255,255,0.3);font-size:11px;font-weight:500;letter-spacing:0.5px;">v31</span></div>
+  <div style="display:flex;align-items:center;padding:0 16px 0 8px;"><span style="color:rgba(255,255,255,0.3);font-size:11px;font-weight:500;letter-spacing:0.5px;">v33</span></div>
 </header>
 
 <!-- ===== SECCIÓN LISTADO ===== -->
@@ -997,112 +997,218 @@ function processDUT(file) {
 async function parseDUT(buffer) {
   try {
     const pdf = await pdfjsLib.getDocument({data: buffer}).promise;
-    let text = '';
-    // Read first 3 pages (cover + contratante + pasajeros header)
-    for(let i = 1; i <= Math.min(3, pdf.numPages); i++) {
-      const page = await pdf.getPage(i);
-      const content = await page.getTextContent();
-      const lines = {};
-      content.items.forEach(item => {
-        const y = Math.round(item.transform[5]);
-        if(!lines[y]) lines[y] = [];
-        lines[y].push({x: item.transform[4], text: item.str});
-      });
-      const sortedYs = Object.keys(lines).map(Number).sort((a,b) => b - a);
-      sortedYs.forEach(y => {
-        text += lines[y].sort((a,b)=>a.x-b.x).map(i=>i.text).join(' ') + '\n';
-      });
-    }
+    const pages = await dutReadPages(pdf);
 
     document.getElementById('dutProgress').classList.remove('show');
-    const data = extractDUTData(text);
+    const data = extractDUTData(pages);
     fillContractFromDUT(data);
-    showDutAlert('success', `✅ DUT cargado. Revisá los datos y completá lo que falte.`);
+
+    const faltan = [];
+    if(!data.cliente) faltan.push('razón social');
+    if(!data.direccion) faltan.push('dirección');
+    if(!data.cuit) faltan.push('CUIT');
+    if(!data.dominio) faltan.push('dominio');
+    if(!data.butacas) faltan.push('butacas');
+    if(!data.origen) faltan.push('origen');
+    if(!data.destino) faltan.push('destino');
+    if(!data.recorrido) faltan.push('recorrido');
+    if(!data.fsalida) faltan.push('fecha de salida');
+    if(!data.fregreso) faltan.push('fecha de regreso');
+    if(data.recorridoSinY) showDutAlert('error', '⚠️ El recorrido no termina en "Y VICEVERSA" ni en "Y <destino>": revisá la redacción del DUT y completá el lugar de regreso a mano.');
+    else if(faltan.length) showDutAlert('error', '⚠️ DUT cargado, pero no pude leer: ' + faltan.join(', ') + '. Completalos a mano.');
+    else showDutAlert('success', '✅ DUT cargado. Revisá los datos antes de generar el contrato.');
   } catch(e) {
     document.getElementById('dutProgress').classList.remove('show');
     showDutAlert('error', '❌ Error al leer el DUT: ' + e.message);
   }
 }
 
-function extractDUTData(text) {
-  const lines = text.split('\n').map(l => l.trim()).filter(l => l.length > 0);
+// Lee las primeras páginas del DUT y devuelve, por página, las líneas de texto
+// (ordenadas de arriba hacia abajo) con la posición X/Y de cada fragmento.
+// En el DUT de la CNRT el texto del PDF trae solo los VALORES (no las etiquetas
+// "Origen:", "Inicio:", etc.), por eso se lee por forma del dato y por posición.
+async function dutReadPages(pdf) {
+  const pages = [];
+  for(let i = 1; i <= Math.min(3, pdf.numPages); i++) {
+    const page = await pdf.getPage(i);
+    const content = await page.getTextContent();
+    const rows = {};
+    content.items.forEach(item => {
+      if(!item.str || !item.str.trim()) return;
+      const y = Math.round(item.transform[5]);
+      if(!rows[y]) rows[y] = [];
+      rows[y].push({x: item.transform[4], str: item.str});
+    });
+    const lines = Object.keys(rows).map(Number).sort((a,b) => b - a).map(y => {
+      const items = rows[y].sort((a,b) => a.x - b.x);
+      return {y: y, items: items, text: items.map(it => it.str).join(' ').replace(/\s+/g, ' ').trim()};
+    });
+    pages.push({lines: lines});
+  }
+  return pages;
+}
+
+// Lugar de regreso según el recorrido:
+//   "... Y VICEVERSA"      -> vuelve al origen
+//   "... Y <otro lugar>"   -> el viaje termina en ese lugar
+//   sin "Y"                -> error de redacción: devuelve '' (se avisa al usuario)
+function calcLugarRegreso(recorrido, origen) {
+  const rec = (recorrido || '').replace(/\s+/g, ' ').trim();
+  if(!rec) return '';
+  if(/\bY\s+VICEVERSA\b/i.test(rec)) return origen || '';
+  const parts = rec.split(/\s+Y\s+/i);
+  if(parts.length > 1) {
+    const fin = parts[parts.length - 1].trim();
+    if(fin) return fin;
+  }
+  return '';
+}
+
+function extractDUTData(pages) {
   const data = {};
+  const RE_PLATE = /^([A-Z]{2}\d{3}[A-Z]{2}|[A-Z]{3}\d{3})$/;
+  const RE_PLATE_END = /\s+([A-Z]{2}\d{3}[A-Z]{2}|[A-Z]{3}\d{3})$/;
+  const RE_CUIT = /^\d{2}-?\d{8}-?\d$/;
+  const RE_FOOTER = /^P[aá]gina\s+\d+/i;
+  const RE_LUGAR = /^[^\d,]+,[^\d,]+,[^\d,]+$/;
+  const CUIT_EMPRESA = '30710013434';
 
-  lines.forEach((line, i) => {
-    const l = line.toLowerCase();
-    const next1 = lines[i+1] || '';
-    const next2 = lines[i+2] || '';
+  const fmtCuit = s => { const d = s.replace(/\D/g, ''); return d.slice(0,2) + '-' + d.slice(2,10) + '-' + d.slice(10); };
+  const lastComma = s => s.slice(s.lastIndexOf(',') + 1).trim();
 
-    // DOMINIO: appears on its own line right after "DOMINIO TITULAR"
-    if(l.includes('dominio titular')) {
-      // Check next lines for the plate pattern
-      [next1, next2].forEach(nl => {
-        const m = nl.match(/^([A-Z]{2}\d{3}[A-Z]{2}|[A-Z]{3}\d{3})$/);
-        if(m && !data.dominio) data.dominio = m[1];
+  // --- Dominio: línea que es solo la patente ---
+  outerDom:
+  for(const p of pages) {
+    for(const l of p.lines) {
+      const m = l.text.match(RE_PLATE);
+      if(m) { data.dominio = m[1]; break outerDom; }
+    }
+  }
+
+  // --- Página del viaje (origen / destino / fechas / butacas) ---
+  for(const p of pages) {
+    // Origen y destino tienen la forma "PAÍS, PROVINCIA, CIUDAD" (sin números).
+    // En viajes internacionales el país del destino puede no ser ARGENTINA.
+    const lugares = p.lines.map(l => ({
+      l: l,
+      t: l.text.replace(/^(origen|destino)[:\s]*/i, '').trim(),
+      lab: ((l.text.match(/^(origen|destino)/i) || [])[1] || '').toLowerCase()
+    })).filter(x => RE_LUGAR.test(x.t));
+    const gOrigen = lugares.find(x => x.lab === 'origen') || lugares[0];
+    const gDestino = lugares.find(x => x.lab === 'destino') || lugares.find(x => x !== gOrigen);
+    if(!gOrigen || !gDestino) continue;
+    const geo = [gOrigen.l, gDestino.l];
+
+    // 4) Origen y destino: lo que va después de la última coma
+    data.origen = lastComma(gOrigen.t);
+    data.destino = lastComma(gDestino.t);
+
+    const pageText = p.lines.map(l => l.text).join('\n');
+
+    // 6) Fechas: Inicio (salida) y Fin (regreso).
+    //    Si el PDF trae las etiquetas se usan; si no (DUT contingencia) se toma la
+    //    línea que contiene solo fechas, arriba del origen. Nunca la fecha de impresión.
+    const mIni = pageText.match(/Inicio[:\s]+(\d{2}\/\d{2}\/\d{4})/i);
+    const mFin = pageText.match(/Fin[:\s]+(\d{2}\/\d{2}\/\d{4})/i);
+    if(mIni) data.fsalida = mIni[1];
+    if(mFin) data.fregreso = mFin[1];
+    if(!data.fsalida || !data.fregreso) {
+      const dates = [];
+      p.lines.filter(l => l.y > geo[0].y && /^(\d{2}\/\d{2}\/\d{4}\s*)+$/.test(l.text)).forEach(l => {
+        (l.text.match(/\d{2}\/\d{2}\/\d{4}/g) || []).forEach(d => dates.push(d));
       });
+      if(!data.fsalida && dates[0]) data.fsalida = dates[0];
+      if(!data.fregreso && dates[1]) data.fregreso = dates[1];
     }
 
-    // Also catch dominio if it appears alone on a line (plate format)
-    if(!data.dominio) {
-      const m = line.match(/^([A-Z]{2}\d{3}[A-Z]{2}|[A-Z]{3}\d{3})$/);
-      if(m) data.dominio = m[1];
+    // 3) Butacas: etiqueta "Cantidad de asientos" si existe; si no, el número
+    //    de hasta 3 cifras que está solo en la columna derecha de la hoja
+    const mBut = pageText.match(/Cantidad de asientos[:\s]+(\d+)/i);
+    if(mBut) data.butacas = mBut[1];
+    else {
+      const cand = [];
+      p.lines.forEach(l => l.items.forEach(it => {
+        if(it.x > 480 && /^\d{1,3}$/.test(it.str.trim())) cand.push({y: l.y, v: it.str.trim()});
+      }));
+      if(cand.length) data.butacas = cand.sort((a,b) => b.y - a.y)[0].v;
+    }
+    break;
+  }
+
+  // --- Página del contratante: razón social / CUIT / domicilio / recorrido ---
+  for(const p of pages) {
+    let li = -1;
+    for(let i = 0; i < p.lines.length; i++) {
+      const t = p.lines[i].text.replace(/^(cuil\s*\/\s*cuit|cuit)[:\s]*/i, '').trim();
+      if(RE_CUIT.test(t) && t.replace(/\D/g, '') !== CUIT_EMPRESA) { li = i; break; }
+    }
+    if(li < 0) continue;
+
+    const cuitTxt = p.lines[li].text.replace(/^(cuil\s*\/\s*cuit|cuit)[:\s]*/i, '').trim();
+    data.cuit = fmtCuit(cuitTxt);
+
+    // 1) Razón social: la línea "Contratante: ..." si existe; si no, la línea
+    //    anterior al CUIT que no sea un rótulo suelto (DOMINIO TITULAR, etc.)
+    const RE_RUIDO = /^(dominio titular|lista declarada|datos del|contenido de|contingencias)/i;
+    for(let i = 0; i < li; i++) {
+      const m = p.lines[i].text.match(/^contratante[:\s]+(.+)/i);
+      if(m && m[1].trim()) { data.cliente = m[1].trim(); break; }
+    }
+    if(!data.cliente) {
+      for(let i = li - 1; i >= 0; i--) {
+        const t = p.lines[i].text.trim();
+        if(!t || RE_PLATE.test(t) || RE_FOOTER.test(t) || RE_RUIDO.test(t) || /\d{2}-?\d{4,}/.test(t)) continue;
+        data.cliente = t; break;
+      }
     }
 
-    // Butacas
-    const butMatch = line.match(/Cantidad de asientos[:\s]+(\d+)/i);
-    if(butMatch) data.butacas = butMatch[1];
-
-    // Origen: "Origen: ARGENTINA, PROVINCIA, CIUDAD"
-    if(l.startsWith('origen')) {
-      const m = line.match(/ARGENTINA,\s*[^,]+,\s*(.+)/i);
-      if(m) data.origen = m[1].trim();
+    // Domicilio del cliente: la línea siguiente al CUIT (sin la patente)
+    let di = -1;
+    for(let i = li + 1; i < p.lines.length; i++) {
+      let t = p.lines[i].text.replace(/^domicilio[:\s]*/i, '').trim();
+      if(!t || RE_PLATE.test(t) || RE_FOOTER.test(t)) continue;
+      t = t.replace(RE_PLATE_END, '').trim();
+      data.direccion = t; di = i; break;
     }
 
-    // Destino: "Destino: ARGENTINA, PROVINCIA, CIUDAD"
-    if(l.startsWith('destino')) {
-      const m = line.match(/ARGENTINA,\s*[^,]+,\s*(.+)/i);
-      if(m) data.destino = m[1].trim();
+    // 5) Recorrido completo: texto del cuadro "Contenido de la programación turística"
+    if(di >= 0) {
+      const rec = [];
+      for(let i = di + 1; i < p.lines.length; i++) {
+        const l = p.lines[i];
+        const t = l.text.trim();
+        if(!t || RE_PLATE.test(t)) continue;
+        if(RE_FOOTER.test(t) || /contingencias/i.test(t) || l.y < 350) break;
+        if(/^itinerario del viaje/i.test(t)) continue;
+        const limpio = t.replace(/^contenido de la programaci[oó]n tur[ií]stica[:\s]*/i, '').trim();
+        if(limpio) rec.push(limpio);
+      }
+      if(rec.length) data.recorrido = rec.join(' ').replace(/\s+/g, ' ').trim();
     }
+    break;
+  }
 
-    // Fechas
-    const inicioMatch = line.match(/Inicio[:\s]+(\d{2}\/\d{2}\/\d{4})/i);
-    if(inicioMatch) data.fsalida = inicioMatch[1];
-
-    const finMatch = line.match(/Fin[:\s]+(\d{2}\/\d{2}\/\d{4})/i);
-    if(finMatch) data.fregreso = finMatch[1];
-
-    // Contratante: "Contratante: NOMBRE"
-    const contMatch = line.match(/^Contratante[:\s]+(.+)/i);
-    if(contMatch && contMatch[1].trim().length > 2) data.cliente = contMatch[1].trim();
-
-    // CUIL/CUIT
-    const cuitMatch = line.match(/CUIL\/CUIT[:\s]+([\d\-]+)/i);
-    if(cuitMatch) data.cuit = cuitMatch[1].trim();
-
-    // Domicilio (contratante)
-    const domicMatch = line.match(/^Domicilio[:\s]+(.+)/i);
-    if(domicMatch && !data.direccion) data.direccion = domicMatch[1].trim();
-
-    // Recorrido turístico
-    if((l.includes('san miguel') || l.includes('tucuman')) && l.includes('viceversa')) {
-      data.recorrido = line.trim();
-    }
-    if(l.includes('san miguel') && (l.includes('termas') || l.includes('salta') || l.includes('jujuy') || l.includes('cordoba'))) {
-      data.recorrido = data.recorrido || line.trim();
-    }
-  });
+  // 7 y 8) Lugar de salida = origen. Lugar de regreso según el recorrido.
+  if(data.origen) data.lsalida = data.origen;
+  data.lregreso = calcLugarRegreso(data.recorrido, data.origen);
+  if(data.recorrido && !data.lregreso) data.recorridoSinY = true;
 
   return data;
 }
 
 function fillContractFromDUT(data) {
-  // Cliente - check if already in dropdown, else set manual
+  // 1) Cliente: se busca primero por CUIT (más confiable) y después por nombre
   const sel = document.getElementById('c-cliente');
   const manual = document.getElementById('c-cliente-manual');
+  const norm = s => (s || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
   let clienteFound = false;
-  if(data.cliente) {
+  if(data.cuit || data.cliente) {
     for(let opt of sel.options) {
-      if(opt.text.toUpperCase() === data.cliente.toUpperCase()) {
+      if(!opt.value || opt.value.startsWith('OTRO')) continue;
+      const optCuit = (opt.value.split('|')[2] || '').replace(/\D/g, '');
+      const mismoCuit = data.cuit && optCuit && optCuit === data.cuit.replace(/\D/g, '');
+      const mismoNombre = data.cliente && norm(opt.text) === norm(data.cliente);
+      if(mismoCuit || mismoNombre) {
         sel.value = opt.value;
         onClienteChange();
         clienteFound = true;
@@ -1114,11 +1220,12 @@ function fillContractFromDUT(data) {
     sel.value = 'OTRO||';
     manual.style.display = 'block';
     if(data.cliente) manual.value = data.cliente;
-    if(data.cuit) document.getElementById('c-cuit').value = data.cuit;
-    if(data.direccion) document.getElementById('c-direccion').value = data.direccion;
   }
+  // Dirección y CUIT siempre se toman del DUT
+  if(data.cuit) document.getElementById('c-cuit').value = data.cuit;
+  if(data.direccion) document.getElementById('c-direccion').value = data.direccion;
 
-  // Unidad - auto-select from dominio
+  // 2) Unidad - se elige automáticamente a partir del dominio
   if(data.dominio) {
     const uSel = document.getElementById('c-unidad');
     let found = false;
@@ -1135,14 +1242,15 @@ function fillContractFromDUT(data) {
       document.getElementById('c-dominio').value = data.dominio;
     }
   }
+  // 3) Butacas (se pisa después de elegir la unidad, para que mande lo que dice el DUT)
   if(data.butacas) document.getElementById('c-butacas').value = data.butacas;
 
-  // Origen / Destino
+  // 4) Origen / Destino y 5) Recorrido completo
   if(data.origen) document.getElementById('c-origen').value = data.origen;
   if(data.destino) document.getElementById('c-destino').value = data.destino;
   if(data.recorrido) document.getElementById('c-recorrido').value = data.recorrido;
 
-  // Fechas: convert DD/MM/YYYY to YYYY-MM-DD
+  // 6) Fechas: DD/MM/YYYY -> YYYY-MM-DD
   if(data.fsalida) {
     const [d,m,y] = data.fsalida.split('/');
     document.getElementById('c-fsalida').value = `${y}-${m}-${d}`;
@@ -1152,11 +1260,9 @@ function fillContractFromDUT(data) {
     document.getElementById('c-fregreso').value = `${y}-${m}-${d}`;
   }
 
-  // Lugar salida/regreso default
-  if(data.origen) {
-    document.getElementById('c-lsalida').value = data.origen;
-    document.getElementById('c-lregreso').value = data.origen;
-  }
+  // 7) Lugar de salida y 8) Lugar de regreso
+  if(data.lsalida) document.getElementById('c-lsalida').value = data.lsalida;
+  document.getElementById('c-lregreso').value = data.lregreso || '';
 }
 
 function showDutAlert(type, msg) {
